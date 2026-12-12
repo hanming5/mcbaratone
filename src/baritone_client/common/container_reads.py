@@ -21,6 +21,7 @@ The same rule is applied to terrain in ``terraform_verify`` and to portals in
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any, Optional, Tuple
 
@@ -66,14 +67,23 @@ def resolve_container_block(
     progress; that avoids both abandoning a real distant base and waiting
     forever on an unreachable one.
     """
-    from .navigation import goto
-    from .storage_safety import load_storage_chunk
+    from .chest_pairs import _data
+    from .navigation import goto, _UnsafeNavigationTelemetry, _verified_navigation_state
+    from .storage_safety import load_storage_chunk, storage_travel_safe
 
     x, y, z = (int(axis) for axis in position)
     read = client.transport.dispatch("get_block", {"x": x, "y": y, "z": z})
     block = read.get("id", "")
     if classify_container_read(block) != "unknown":
         return block
+    # Even recovery access only permits a nearby interaction, never a trip
+    # to load an unobserved destination while hurt, starving, or already moving.
+    try:
+        live = _verified_navigation_state(_data(client.transport.dispatch("get_state", {})))
+    except (_UnsafeNavigationTelemetry, ValueError, TypeError, OverflowError):
+        return None
+    if live.get("is_pathing") is not False or not storage_travel_safe(live):
+        return None
     print(f"STORAGE: loading saved chest chunk at {(x, y, z)}")
     if not load_storage_chunk(client, (x, y, z), goto):
         print("STORAGE: could not reach saved chest chunk")
@@ -200,6 +210,129 @@ def clear_occluded_container_face(
                 break
 
 
+_OPEN_AIR = {"minecraft:air", "minecraft:cave_air"}
+_FULL_SUPPORT = {
+    "furnace", "blast_furnace", "smoker", "crafting_table", "stone", "smooth_stone",
+    "cobblestone", "mossy_cobblestone", "stone_bricks", "bricks", "dirt", "grass_block",
+    "coarse_dirt", "andesite", "diorite", "granite", "deepslate", "cobbled_deepslate",
+    "deepslate_bricks", "sandstone", "sand", "gravel", "netherrack", "tuff", "obsidian",
+}
+
+
+def _stand_block(client, x, y, z):
+    from .chest_pairs import _data
+    from ..core.exceptions import CommandError, TransportError
+
+    try:
+        raw = client.transport.dispatch("get_block", {"x": x, "y": y, "z": z})
+        return str(_data(raw).get("id") or "")
+    except (CommandError, TransportError, ValueError):
+        return ""
+
+
+def _safe_stand(client, stand):
+    x, y, z = stand
+    floor = _stand_block(client, x, y - 1, z)
+    if not floor.startswith("minecraft:"):
+        return False
+    kind = floor.split(":", 1)[1]
+    return ((kind in _FULL_SUPPORT or kind.endswith(("_planks", "_log", "_wood", "_concrete")))
+            and _stand_block(client, x, y, z) in _OPEN_AIR
+            and _stand_block(client, x, y + 1, z) in _OPEN_AIR)
+
+
+def _stand_candidates(client, position):
+    x, y, z = position
+    sides = ((x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1))
+    for level in (y, y + 1):
+        # An elevated interaction needs an unobstructed line to the lid.
+        if level > y and _stand_block(client, x, level, z) not in _OPEN_AIR:
+            return
+        for sx, sz in sides:
+            stand = (sx, level, sz)
+            if _safe_stand(client, stand):
+                yield stand
+
+
+def _walk_to_stand(client, stand, distance):
+    from .home_surface import HOME_FLOOR_MARGIN, home_route_floor
+    from .navigation import goto
+    from .storage_safety import storage_travel_must_abort
+
+    def safe(state):
+        if storage_travel_must_abort(state):
+            client._storage_survival_abort = True
+            return False
+        return True
+
+    # Force the supervised route's no-break policy even without a bound home.
+    # A short interaction failure must never trigger underground excavation.
+    prior = getattr(client, "_protected_surface_work", None)
+    egress = getattr(client, "_below_home_egress_after", 0.0)
+    x, y, z = stand
+    prior_guard = home_route_floor(client, x, y, z)
+    floor = y - HOME_FLOOR_MARGIN
+    client._protected_surface_work = (x, max(floor, prior_guard[1]) if prior_guard else floor, z)
+    client._below_home_egress_after = math.inf
+    try:
+        client._last_navigation_outcome = None
+        client._last_navigation_survival_abort = False
+        timeout = min(60, max(10, math.ceil(distance / 3) + 5))
+        return goto(client, *stand, timeout=timeout, check_interval=0.25, tolerance=0.5, route_guard=safe)
+    finally:
+        client._protected_surface_work = prior
+        client._below_home_egress_after = egress
+
+
+def approach_container(client, position, *, allow_recovery_access=False) -> bool:
+    """Find a safe adjacent stand without cutting through a compact base."""
+    from .chest_pairs import _data
+    from .navigation import _UnsafeNavigationTelemetry, _verified_navigation_state
+    from .storage_safety import storage_distance, storage_travel_must_abort, storage_travel_safe
+    from ..core.exceptions import CommandError, TransportError
+
+    def read():
+        return _data(client.transport.dispatch("get_state", {}))
+
+    def standing(state):
+        pos = state.get("block_position") or state.get("position")
+        return tuple(math.floor(float(pos[axis])) for axis in "xyz") if pos else None
+
+    try:
+        state = _verified_navigation_state(read())
+        if state.get("is_pathing") is not False:
+            return False
+        here = standing(state)
+        nearby = (here is not None and abs(here[1] - position[1]) <= 2
+                  and storage_distance(state, position) <= 4.5)
+        if not storage_travel_safe(state):
+            return allow_recovery_access and nearby
+        if here is None:
+            return False
+        candidates = list(_stand_candidates(client, position))
+        if here in candidates:
+            return True
+        if not candidates:
+            return nearby
+        candidates.sort(key=lambda stand: (stand[1], math.dist(here, stand)))
+        for stand in candidates[:2]:
+            arrived = _walk_to_stand(client, stand, math.dist(here, stand))
+            after = _verified_navigation_state(read())
+            if (after.get("is_pathing") is not False or storage_travel_must_abort(after)
+                    or getattr(client, "_storage_survival_abort", False)
+                    or getattr(client, "_last_navigation_survival_abort", False)):
+                return False
+            if arrived:
+                x, y, z = position
+                return (standing(after) == stand and _safe_stand(client, stand)
+                        and (stand[1] == y or _stand_block(client, x, y + 1, z) in _OPEN_AIR))
+            if getattr(client, "_last_navigation_outcome", None) not in ("stalled", "timeout"):
+                return False
+    except (KeyError, TypeError, ValueError, OverflowError, _UnsafeNavigationTelemetry, CommandError, TransportError):
+        return False
+    return False
+
+
 def open_verified_container(
     client: Any,
     position: Tuple[int, int, int],
@@ -209,63 +342,73 @@ def open_verified_container(
 ) -> Optional[dict]:
     """Approach and open a container, returning only a verified screen."""
     from . import harness_ops
-    from .navigation import goto
+    from .chest_pairs import complete_screen
+    from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+    from ..observability import emit_diagnostic
+
+    started = time.monotonic()
+
+    def report(outcome):
+        emit_diagnostic("storage_access", chest=position, outcome=outcome,
+                   recovery_allowed=allow_recovery_access,
+                   duration_ms=round((time.monotonic() - started) * 1000))
+
+    def verify(screen):
+        data = complete_screen(screen)
+        sync_id = data.get("sync_id", screen.get("sync_id"))
+        if type(sync_id) is not int or sync_id <= 0:
+            raise ValueError("missing or invalid container sync ID")
 
     cx, cy, cz = (int(axis) for axis in position)
-    for sx, sy, sz in (
-        (cx + 1, cy, cz), (cx + 1, cy, cz + 1), (cx, cy, cz + 1),
-        (cx - 1, cy, cz), (cx, cy, cz - 1), (cx - 1, cy, cz - 1),
-    ):
-        stand = client.transport.dispatch(
-            "get_block", {"x": sx, "y": sy, "z": sz}
-        ).get("id", "")
-        floor = client.transport.dispatch(
-            "get_block", {"x": sx, "y": sy - 1, "z": sz}
-        ).get("id", "")
-        if "air" not in stand or "air" in floor:
-            continue
-        goto(client, sx, sy, sz, timeout=20, check_interval=0.25, tolerance=0.5)
-        break
+    if not approach_container(client, (cx, cy, cz), allow_recovery_access=allow_recovery_access):
+        report("approach_refused")
+        return None
+    # A pre-travel sighting does not establish what is there after arrival.
+    if not is_storage_container(_stand_block(client, cx, cy, cz)):
+        report("target_unverified")
+        return None
 
-    screen: dict = {}
-    try:
-        if harness_ops.available() and harness_ops.open_container(
-            client,
-            (cx, cy, cz),
-            timeout=4.0,
-            attempts=attempts,
-            allow_recovery_access=allow_recovery_access,
-        ):
+    if harness_ops.available():
+        try:
+            if not harness_ops.open_container(
+                client, (cx, cy, cz), timeout=4.0, attempts=1,
+                allow_recovery_access=allow_recovery_access, allow_reposition=False,
+            ):
+                report("open_refused")
+                return None
             screen = client.transport.dispatch("get_screen", {})
-            data = screen.get("data", screen)
-            total_slots = int(data.get("total_slots") or len(data.get("slots", [])))
-            if total_slots in (63, 90):
-                return screen
-    except Exception as exc:
-        print(f"STORAGE: verified chest opener failed ({exc}); retrying natively")
-
-    for _attempt in range(3):
-        try:
-            client.transport.dispatch(
-                "look_at", {"x": cx + 0.5, "y": cy + 0.5, "z": cz + 0.5}
-            )
-            time.sleep(0.2)
-        except Exception:
-            pass
-        try:
-            client.transport.dispatch("interact_block", {"x": cx, "y": cy, "z": cz})
+            verify(screen)
+            report("screen_verified")
+            return screen
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
         except Exception as exc:
-            print(f"STORAGE: native interact_block failed ({exc})")
-            continue
+            report("open_or_screen_error")
+            harness_ops.close_container(client)
+            print(f"STORAGE: verified chest opener failed ({exc})")
+            return None
+
+    # The legacy attempts argument cannot authorize replaying an uncertain
+    # interaction. Poll for its result, never send a second interaction.
+    try:
+        client.transport.dispatch(
+            "look_at", {"x": cx + 0.5, "y": cy + 0.5, "z": cz + 0.5}
+        )
+        time.sleep(0.2)
+        client.transport.dispatch("interact_block", {"x": cx, "y": cy, "z": cz})
         for _ in range(20):
+            screen = client.transport.dispatch("get_screen", {})
             try:
-                screen = client.transport.dispatch("get_screen", {})
-            except Exception:
-                break
-            data = screen.get("data", screen)
-            total_slots = int(data.get("total_slots") or len(data.get("slots", [])))
-            if total_slots in (63, 90):
-                return screen
-            time.sleep(0.1)
-        client.transport.dispatch("close_screen", {})
+                verify(screen)
+            except ValueError:
+                time.sleep(0.1)
+                continue
+            report("screen_verified")
+            return screen
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception as exc:
+        print(f"STORAGE: native container open failed ({exc})")
+    harness_ops.close_container(client)
+    report("screen_not_verified")
     return None

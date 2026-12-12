@@ -50,6 +50,8 @@ PLAN_MOVES = 5
 MAX_TRAIL = 400
 #: Steps a trip may back up its own tunnel when no ore plans from the cell it is in.
 BACKTRACK_STEPS = 6
+#: Time to walk back onto the tunnel after a defence chased or fled off it.
+REJOIN_SECONDS = 90
 MIN_FREE_SLOTS = 3
 PICKAXE_RETURN_RESERVE = 32
 MINING_PICKAXES = {f"minecraft:{tier}_pickaxe" for tier in ("stone", "iron", "diamond", "netherite")}
@@ -87,6 +89,9 @@ class TripStats:
     reason: str = ""
     #: Non-iron ores dug (gold while the piglin ward is short).
     extra_ores: int = 0
+    #: Verified ore blocks, including incidental digs along the planned path.
+    ores_dug: Dict[str, int] = field(default_factory=dict)
+    retreat_reason: str = ""
 
 
 def _unwrap(value: Any) -> Dict[str, Any]:
@@ -319,6 +324,8 @@ class TunnelMiner:
                 time.sleep(0.3)
                 if self.block(cell) in OPEN_BLOCKS:
                     self.stats.dug += 1
+                    if is_ore(block):
+                        self.stats.ores_dug[block] = self.stats.ores_dug.get(block, 0) + 1
                     self.own.add(cell)  # what we dug is our tunnel, not a cave
                     return
         raise MineAbort(f"could not dig {block}")
@@ -437,10 +444,13 @@ class TunnelMiner:
                 if abs(dx) + abs(dz) != 1 or abs(dy) > 1:
                     raise MineAbort("recorded tunnel contains a non-adjacent waypoint")
                 arrived = False
+                observed = here
                 for _attempt in range(2):
                     self.check(returning=returning)
                     if return_deadline is not None and time.monotonic() >= return_deadline:
                         raise MineAbort("return route time limit")
+                    if observed not in (here, target, beyond):
+                        self._rejoin(observed, here, return_deadline)
                     from .tunnel_travel_defense import TARGET_UNSUPPORTED, CorridorStepDefense, broken_step
 
                     on_defense = CorridorStepDefense(
@@ -452,16 +462,21 @@ class TunnelMiner:
                                 and broken_step(target, self.block)):
                             raise RouteBroken(reason, index)
                         raise MineAbort(reason)
-                    goto(
-                        self.client, *target,
-                        timeout=min(timeout, max(1, int(return_deadline - time.monotonic())))
-                        if return_deadline is not None else timeout,
-                        check_interval=0.5, tolerance=0.8,
-                        on_defense=on_defense,
-                    )
-                    if on_defense.abort_reason is not None:
-                        raise MineAbort(on_defense.abort_reason)
-                    observed = self.cell()
+                    arrival = None
+                    try:
+                        goto(
+                            self.client, *target,
+                            timeout=min(timeout, max(1, int(return_deadline - time.monotonic())))
+                            if return_deadline is not None else timeout,
+                            check_interval=0.5, tolerance=0.8,
+                            on_defense=on_defense,
+                        )
+                        if on_defense.abort_reason is not None:
+                            raise MineAbort(on_defense.abort_reason)
+                        arrival = self.state()
+                        observed = arrival["cell"]
+                    finally:
+                        on_defense.finish(arrival)
                     if observed == target:
                         arrived = True
                         break
@@ -493,6 +508,25 @@ class TunnelMiner:
                     _owe(self.client, {"allowBreak": "true"})
                     raise MineAbort(f"could not restore allowBreak after tunnel travel: {exc}") from exc
 
+    def _rejoin(self, off: Cell, cell: Cell, return_deadline: Optional[float]) -> None:
+        """Walk back onto the recorded corridor after a defence moved the bot.
+
+        Live A1 2026-12-05..12: all 19 trips that ended "tunnel corridor
+        combat observation is incomplete or unsafe" had first chased or fled a
+        mob from a cave beside the saved descent, once 35 m off the route. The
+        retried hop then judged every snapshot from off the corridor and gave
+        up. Digging stays disabled, so this walk can only use open ground.
+        """
+        from .navigation import goto
+
+        print(f"TUNNEL MINER: defence left the bot at {off}; rejoining the tunnel at {cell}")
+        timeout = REJOIN_SECONDS
+        if return_deadline is not None:
+            timeout = min(timeout, max(1, int(return_deadline - time.monotonic())))
+        goto(self.client, *cell, timeout=timeout, check_interval=0.5, tolerance=0.8)
+        if self.cell() != cell:
+            raise MineAbort("could not rejoin the tunnel after defence")
+
     def descend(self, spine: Sequence[Cell]) -> None:
         """Walk a recorded spine from the entrance to its end.
 
@@ -522,6 +556,7 @@ class TunnelMiner:
             here = self.cell()
             forward = list(reversed(path))
             if here not in forward:
+                self.stats.retreat_reason = "off the recorded tunnel"
                 return False
             index = forward.index(here)
             route = list(reversed(forward[: index + 1]))
@@ -532,8 +567,12 @@ class TunnelMiner:
                 # complete return and each individual hop.
                 deadline = time.monotonic() + route_travel_seconds(route)
                 self._hop(route[1:], timeout=20, returning=True, return_deadline=deadline)
-            return self.cell() == forward[0]
+            if self.cell() != forward[0]:
+                self.stats.retreat_reason = "entrance not reached"
+                return False
+            return True
         except MineAbort as exc:
+            self.stats.retreat_reason = exc.reason
             print(f"TUNNEL MINER: retreat stopped ({exc.reason})")
             return False
 

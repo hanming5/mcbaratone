@@ -13,7 +13,7 @@ import re
 import time
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .role_profile import load_role_profile
 from .state_manager import Phase
@@ -60,6 +60,16 @@ PREPARED_FOOD_ITEMS = (
     "minecraft:golden_carrot",
     "minecraft:golden_apple",
 )
+#: Convert carrots to bread-sized meals by hunger restored.
+CARROT = "minecraft:carrot"
+CARROT_HUNGER = 3
+BREAD_HUNGER = 5
+
+
+def prepared_food_reserve(count: Callable[[str], int]) -> int:
+    """Expedition food carried, in bread-sized meals, from ``count(item)``."""
+    prepared = sum(count(item) for item in PREPARED_FOOD_ITEMS)
+    return prepared + count(CARROT) * CARROT_HUNGER // BREAD_HUNGER
 
 
 def _count(inventory: Mapping[str, Any], item_id: str) -> int:
@@ -199,7 +209,7 @@ def readiness_snapshot(
         "obsidian": _count(inventory, "minecraft:obsidian"),
         "iron": _count(inventory, "minecraft:iron_ingot"),
         "diamonds": _count(inventory, "minecraft:diamond"),
-        "prepared_food": sum(_count(inventory, item) for item in PREPARED_FOOD_ITEMS),
+        "prepared_food": prepared_food_reserve(lambda item: _count(inventory, item)),
     }
     completed_names = sorted(phase.name for phase in set(completed))
     craftable_eyes = min(
@@ -346,6 +356,7 @@ __all__ = [
     "bot_name",
     "default_fleet_role",
     "fleet_role",
+    "prepared_food_reserve",
     "readiness_snapshot",
     "record_readiness",
     "role_focused_candidates",

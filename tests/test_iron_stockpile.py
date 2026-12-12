@@ -19,6 +19,7 @@ class Bot(FakeWorld):
         self.deposits = []
         self.food = 20
         self.extra = []  # carried items beyond the pickaxe and dirt
+        self.armed = True
 
     def dispatch(self, route, payload):
         data = super().dispatch(route, payload)
@@ -26,12 +27,19 @@ class Bot(FakeWorld):
             data["food_level"] = self.food
         if route == "get_inventory":
             data["inventory"] = data["inventory"] + [dict(item, slot=30 + n) for n, item in enumerate(self.extra)]
+            if self.armed:
+                data["inventory"].append(dict(slot=35, id="minecraft:stone_sword", count=1, damage=0, max_damage=131))
+            for slot, item, count in ((34, "minecraft:iron_ingot", self.ingots), (33, "minecraft:raw_iron", self.raw_iron)):
+                if count:
+                    data["inventory"].append(dict(slot=slot, id=item, count=count))
         return data
 
 
 @pytest.fixture
 def bot(monkeypatch):
     w = Bot()
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for",
+                        lambda *_a: SimpleNamespace(list_containers=lambda: []))
     monkeypatch.setattr("baritone_client.common.navigation.goto", w.goto)
     monkeypatch.setattr("baritone_client.common.harness_ops.place_block_exact", w.place)
     monkeypatch.setattr("baritone_client.common.resources.equip_best_pickaxe", lambda _c, **_k: True)
@@ -39,6 +47,7 @@ def bot(monkeypatch):
     counts = {
         "minecraft:torch": lambda: w.torches,
         "minecraft:raw_iron": lambda: w.raw_iron,
+        "minecraft:raw_gold": lambda: getattr(w, "raw_gold", 0),
         "minecraft:iron_ingot": lambda: w.ingots,
     }
     monkeypatch.setattr(
@@ -115,7 +124,7 @@ def test_not_due_when_unsafe_or_unneeded(bot, monkeypatch, case):
     elif case == "no_state":
         st = None
     elif case == "kit_gap":
-        monkeypatch.setattr("baritone_client.automator.weapon_upkeep.kit_gaps", lambda _c: ["x"])
+        bot.armed = False
     elif case == "dead":
         bot.health = 0.0
     assert not iron_stockpile.supply_due(bot, st, signals, now=1000.0)
@@ -422,21 +431,26 @@ def test_a_mob_during_the_trip_still_brings_the_bot_home_and_keeps_what_it_mined
 
 
 # -- the scheduler hook -----------------------------------------------------
-def test_armour_upkeep_offers_and_runs_the_iron_trip(bot, monkeypatch):
+def test_iron_refill_is_independent_of_armour_work(bot, monkeypatch):
     monkeypatch.setattr(armor_upkeep, "equipped_pieces", lambda _c: 4)
     monkeypatch.setattr(armor_upkeep, "needs_freeze_boots", lambda _c: False)
     monkeypatch.setattr("baritone_client.automator.armor_upkeep.worn_out_pieces", lambda _c: [])
     signals = SimpleNamespace(health=20.0, nearby_hostiles=0)
 
-    offer = armor_upkeep.select_armor_opportunity(bot, signals, True, state())
+    offer = iron_stockpile.select_mining_job(bot, state(), signals, 1000)
     assert offer is not None and offer.score == 185 and "iron stock 0" in offer.reason
+    assert offer.kind is iron_stockpile.OpportunityKind.IRON_REFILL
+    assert armor_upkeep.select_armor_opportunity(bot, signals, True, state()) is None
 
     ran = []
     monkeypatch.setattr(
-        iron_stockpile, "run_supply_trip", lambda _c, _s: ran.append(1) or (True, "mined 9", 0, 9)
+        iron_stockpile, "run_supply_trip", lambda _c, _s, **kw: ran.append(kw["expected"]) or (True, "mined 9", 0, 9)
     )
-    assert armor_upkeep.run_armor_upkeep(bot, state()) == (True, "mined 9", 0, 9)
-    assert ran == [1]
+    monkeypatch.setattr(armor_upkeep, "_run_armor", lambda *_: (False, "unchanged", 4, 4))
+    assert not armor_upkeep.run_armor_upkeep(bot, state())[0]
+    assert not ran
+    assert iron_stockpile.run_mining_job(bot, state(), offer.kind, lambda *_: True) == (True, "mined 9", 0, 9)
+    assert ran == [offer.kind]
 
 
 def _house_loads_with_a_crafting_table_in_the_anchor(w):
@@ -670,32 +684,78 @@ def crafted(bot, monkeypatch):
     return made
 
 
-def test_an_iron_pickaxe_is_crafted_when_iron_and_sticks_allow(bot, crafted):
+@pytest.fixture
+def home(bot, monkeypatch):
+    """Home chests: ``home.planks`` oak planks; banked ingots are ``bot.banked``."""
+    fetched = []
+    stock = SimpleNamespace(planks=0, fetched=fetched)
+
+    def withdraw(_client, _state, item, wanted, **_k):
+        fetched.append(item)
+        if item == "minecraft:iron_ingot":
+            moved = min(bot.banked, max(0, wanted - bot.ingots))
+            bot.banked -= moved
+            bot.ingots += moved
+        elif item == "minecraft:oak_planks" and stock.planks:
+            moved = min(stock.planks, wanted)
+            stock.planks -= moved
+            bot.extra = bot.extra + [{"id": item, "count": moved}]
+
+    monkeypatch.setattr("baritone_client.common.home_respawn.withdraw_from_home_containers", withdraw)
+    return stock
+
+
+def test_an_iron_pickaxe_is_crafted_when_iron_and_sticks_allow(bot, crafted, home):
     bot.ingots, bot.extra = 7, [PLANKS]
-    assert iron_stockpile._ensure_iron_pickaxe(bot) == "crafted an iron pickaxe"
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == "crafted an iron pickaxe"
     assert crafted == [("minecraft:iron_pickaxe", 1)] and bot.ingots == 4  # four kept for armour
+    assert home.fetched == []
 
 
-@pytest.mark.parametrize("case", ["six ingots", "no wood", "already iron"])
-def test_no_iron_pickaxe_is_crafted_without_need_or_means(bot, crafted, case):
+@pytest.mark.parametrize("case", ["six ingots", "no wood anywhere", "already iron"])
+def test_no_iron_pickaxe_is_crafted_without_need_or_means(bot, crafted, home, case):
     bot.ingots, bot.extra = 7, [PLANKS]
     if case == "six ingots":
         bot.ingots = 6
-    if case == "no wood":
+    if case == "no wood anywhere":
         bot.extra = []  # crafting would go out to gather wood first
     if case == "already iron":
         bot.pick_id = "minecraft:iron_pickaxe"
-    assert iron_stockpile._ensure_iron_pickaxe(bot) == ""
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == ""
     assert crafted == []
 
 
-def test_a_spent_iron_pickaxe_is_replaced(bot, crafted):
+def test_a_spent_iron_pickaxe_is_replaced(bot, crafted, home):
     bot.ingots, bot.extra = 9, [{"id": "minecraft:stick", "count": 2}]
     bot.pick_id, bot.pick_damage = "minecraft:iron_pickaxe", 230  # 20 uses: below the return reserve
-    assert iron_stockpile._ensure_iron_pickaxe(bot) == "crafted an iron pickaxe"
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == "crafted an iron pickaxe"
 
 
-def test_the_trip_crafts_the_pickaxe_before_it_sets_out(bot, crafted, monkeypatch):
+# Live A1 2026-12-11: trips set out with 2 ingots, 8-15 raw iron, one stick
+# and no planks, while the home chests held about 380 planks.
+def test_carried_raw_iron_is_smelted_and_planks_fetched_for_the_pickaxe(bot, crafted, home):
+    bot.ingots, bot.raw_iron, bot.extra = 2, 15, [{"id": "minecraft:stick", "count": 1}]
+    home.planks = 380
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == "crafted an iron pickaxe"
+    assert bot.raw_iron == 0 and bot.ingots == 14
+    assert home.fetched == ["minecraft:oak_planks"]
+
+
+def test_banked_ingots_are_fetched_for_the_pickaxe(bot, crafted, home):
+    bot.ingots, bot.banked, bot.extra = 3, 10, [PLANKS]
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == "crafted an iron pickaxe"
+    assert home.fetched == ["minecraft:iron_ingot"]
+
+
+def test_nothing_is_fetched_when_iron_is_short_everywhere(bot, crafted, home):
+    bot.ingots, bot.raw_iron, bot.banked = 2, 3, 1  # 6 in all
+    home.planks = 380
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == ""
+    assert bot.raw_iron == 3  # no furnace visit for a pickaxe it cannot make
+    assert home.fetched == [] and crafted == []
+
+
+def test_the_trip_crafts_the_pickaxe_before_it_sets_out(bot, crafted, home, monkeypatch):
     bot.ingots, bot.extra = 10, [PLANKS]
     spine = [[16 + n, 70, 0] for n in range(3)]
     st = state({iron_stockpile.KEY: {"entrance": spine[0], "spine": spine}})
@@ -711,3 +771,140 @@ def test_the_trip_crafts_the_pickaxe_before_it_sets_out(bot, crafted, monkeypatc
     monkeypatch.setattr(tm.TunnelMiner, "retreat", lambda _miner: True)
     ok, _detail, *_ = iron_stockpile.run_supply_trip(bot, st, now=1000)
     assert ok and carried == ["minecraft:iron_pickaxe"]
+
+
+# --- gold trips (live A1 2026-12-12) -------------------------------------------------
+# Gold was dug only on iron trips, which run below LOW_STOCK. The first
+# iron-pickaxe trip lifted stock from 26 to 61, and no trip ran again.
+@pytest.fixture
+def gold(bot, monkeypatch):
+    from baritone_client.common import piglin_ward
+
+    bot.pick_id = "minecraft:iron_pickaxe"
+    bot.banked, bot.ingots = 40, 21  # iron well stocked
+    wanted = SimpleNamespace(gold=True)
+    monkeypatch.setattr(piglin_ward, "gold_wanted", lambda _c, _s: wanted.gold)
+    monkeypatch.setattr(piglin_ward, "stock_ward", lambda _c, _s: "")
+    return wanted
+
+
+def test_a_gold_trip_is_due_with_iron_stocked(bot, gold):
+    signals = SimpleNamespace(health=20.0, nearby_hostiles=0)
+    assert iron_stockpile.supply_due(bot, state(), signals, now=1000.0)
+
+
+@pytest.mark.parametrize("case", ["ward not short", "stone pickaxe", "resting", "unsafe"])
+def test_no_gold_trip_without_need_means_or_rest(bot, gold, case):
+    signals = SimpleNamespace(health=20.0, nearby_hostiles=0)
+    st = state()
+    if case == "ward not short":
+        gold.gold = False
+    elif case == "stone pickaxe":
+        bot.pick_id = "minecraft:stone_pickaxe"  # gold ore drops nothing to stone
+    elif case == "resting":
+        st.custom_data[iron_stockpile.KEY] = {"gold_next": 1000.0 + 1.0}
+    elif case == "unsafe":
+        signals.nearby_hostiles = 1
+    assert not iron_stockpile.supply_due(bot, st, signals, now=1000.0)
+
+
+def _gold_trip(bot, monkeypatch, dug_gold, mined_iron):
+    spine = [[16 + n, 70, 0] for n in range(3)]
+    st = state({iron_stockpile.KEY: {"entrance": spine[0], "spine": spine}})
+    goals = []
+
+    def mine(miner, goal, _count):
+        goals.append(goal)
+        miner.stats.extra_ores = dug_gold
+        bot.raw_gold = dug_gold
+        bot.raw_iron += mined_iron
+        return "deadline"
+
+    monkeypatch.setattr(tm.TunnelMiner, "descend", lambda _miner, _spine: None)
+    monkeypatch.setattr(tm.TunnelMiner, "mine", mine)
+    monkeypatch.setattr(tm.TunnelMiner, "retreat", lambda _miner: True)
+    ok, detail, *_ = iron_stockpile.run_supply_trip(bot, st, now=1000)
+    return ok, detail, goals, st.custom_data[iron_stockpile.KEY]
+
+
+def test_a_gold_trip_searches_a_full_trip_and_then_rests(bot, gold, monkeypatch):
+    ok, detail, goals, rec = _gold_trip(bot, monkeypatch, dug_gold=3, mined_iron=0)
+    # Stock 61 is near TARGET_STOCK: a refill would stop after 3 raw iron.
+    assert goals == [iron_stockpile.MAX_RAW_PER_TRIP]
+    assert ok and "dug 3 gold ore" in detail  # gold alone is a successful trip
+    assert rec["gold_next"] == 1000 + iron_stockpile.GOLD_TRIP_REST
+
+
+def test_a_gold_trip_that_finds_nothing_is_not_a_success(bot, gold, monkeypatch):
+    ok, _detail, _goals, rec = _gold_trip(bot, monkeypatch, dug_gold=0, mined_iron=0)
+    assert not ok and rec["gold_next"] == 1000 + iron_stockpile.GOLD_TRIP_REST
+
+
+def test_an_iron_refill_keeps_its_target_and_sets_no_gold_rest(bot, gold, monkeypatch):
+    bot.banked, bot.ingots = 0, 10
+    _ok, _detail, goals, rec = _gold_trip(bot, monkeypatch, dug_gold=0, mined_iron=4)
+    assert goals == [min(iron_stockpile.MAX_RAW_PER_TRIP, iron_stockpile.TARGET_STOCK - 10)]
+    assert "gold_next" not in rec
+
+
+def test_the_gold_trip_ranks_below_an_iron_refill_and_food(bot, gold):
+    signals = SimpleNamespace(health=20.0, nearby_hostiles=0)
+    opportunity = iron_stockpile.select_mining_job(bot, state(), signals, 1000)
+    assert opportunity is not None and opportunity.score == 175
+    assert "golden armour" in opportunity.reason
+    assert opportunity.kind is iron_stockpile.OpportunityKind.GOLD_TRIP
+
+
+def test_iron_does_not_count_as_gold(bot, gold, monkeypatch):
+    ok, _, _, rec = _gold_trip(bot, monkeypatch, dug_gold=0, mined_iron=5)
+    assert not ok and rec["gold_failures"] == 1 and "next_trip" not in rec
+
+
+def test_dispatch_refuses_switching_jobs_or_ignoring_rest(bot, gold, monkeypatch):
+    monkeypatch.setattr(iron_stockpile, "run_supply_trip", lambda *_a, **_kw: pytest.fail("wrong trip"))
+    kind = iron_stockpile.OpportunityKind
+    assert not iron_stockpile.run_mining_job(bot, state(), kind.IRON_REFILL, lambda *_: True)[0]
+    assert not iron_stockpile.run_mining_job(bot, state(), kind.GOLD_TRIP, lambda *_: False)[0]
+    bot.health = 8
+    assert not iron_stockpile.run_mining_job(bot, state(), kind.GOLD_TRIP, lambda *_: True)[0]
+
+
+def test_armor_and_iron_clocks_do_not_block_gold(bot, gold):
+    from baritone_client.automator.adaptive_scheduler import AdaptiveScheduler, GameSignals
+
+    st = state({iron_stockpile.KEY: {"next_trip": 2000},
+                "adaptive_scheduler": {"opportunities": {"armor_upkeep": {"last_attempt": 995},
+                                                         "iron_refill": {"last_attempt": 995}}}})
+    scheduler = AdaptiveScheduler(bot, None, st)
+    signals = GameSignals(observed=True, entities_observed=True, health=20, food=20, dimension="minecraft:overworld")
+    offer = iron_stockpile.select_mining_job(bot, st, signals, 1000, scheduler._cooldown_ready)
+    assert offer.kind is iron_stockpile.OpportunityKind.GOLD_TRIP
+
+
+@pytest.mark.parametrize("problem", ["hostile", "missing_entities", "bad_entities", "rejected_inventory",
+                                     "no_weapon", "worn_pickaxe", "unknown_durability"])
+def test_dispatch_rechecks_departure_evidence(bot, monkeypatch, problem):
+    kind = iron_stockpile.OpportunityKind.IRON_REFILL
+    monkeypatch.setattr(iron_stockpile, "run_supply_trip", lambda *_a, **_kw: pytest.fail("unsafe departure"))
+    if problem == "hostile":
+        bot.entities = [{"type": "minecraft:zombie", "distance": 4.0}]
+    elif problem == "missing_entities":
+        bot.entity_error = True
+    elif problem == "bad_entities":
+        bot.entity_response = {"success": False, "entities": []}
+    elif problem == "rejected_inventory":
+        bot.transport.dispatch = lambda r, p: dict(bot.dispatch(r, p), success=False) if r == "get_inventory" else bot.dispatch(r, p)
+    elif problem == "no_weapon":
+        bot.armed = False
+    else:
+        bot.pick_damage = 130 if problem == "worn_pickaxe" else None
+    assert not iron_stockpile.run_mining_job(bot, state(), kind, lambda *_: True)[0]
+
+
+def test_supply_chest_banking_respects_player_allocation(bot, monkeypatch):
+    rows = [dict(x=2, y=70, z=2, dimension="minecraft:overworld", metadata_json={"player_owned": True})]
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for",
+                        lambda *_a: SimpleNamespace(list_containers=lambda: rows))
+    bot.ingots, bot.used_slots = 50, 29
+    assert iron_stockpile._bank(bot, state()) == iron_stockpile._make_room(bot, state()) == 0
+    assert not bot.deposits

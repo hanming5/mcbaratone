@@ -1,7 +1,10 @@
 """Fresh, read-only evidence that a saved crop-plot height is valid."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
+from .. import observability
+from .farm_planting import TILLABLE
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 
@@ -43,12 +46,21 @@ def _block_data(client, position):
     return block
 
 
-def verified_crop_plot_plane(client, origin) -> bool:
-    """Freshly verify irrigation, soil, and crops on a saved 5x5 plane.
+@dataclass(frozen=True)
+class PlotEvidence:
+    irrigated: bool
+    crops: frozenset[str]
+    ripe: frozenset[str]
+    empty_soil: int
+    safe_center: bool
+
+
+def _inspect_plot(client, origin, counts) -> PlotEvidence | None:
+    """Observe irrigation and supported crops on a saved 5x5 plane.
 
     ``origin`` is the soil-level center recorded by farm setup. Water may be
-    off-center, but must be a level-0 source on that plane. At least one
-    farmland tile must support a recognized crop at ``y + 1``. Any missing or
+    off-center, but must be a level-0 source on that plane. Only supported
+    crop blocks at ``y + 1`` count as a crop. Any missing or
     error response in the declared footprint fails closed; stale metadata or
     a partial observation never authorizes native harvesting.
     """
@@ -60,29 +72,84 @@ def verified_crop_plot_plane(client, origin) -> bool:
             for value in origin
         )
     ):
-        return False
+        return None
 
     x, y, z = origin
     half = _PLOT_SIZE // 2
-    source_water = False
-    farmland = False
-    crop_on_farmland = False
+    crops = set()
+    ripe = set()
+    empty_soil = 0
+    safe_center = True
     for dx in range(-half, half + 1):
         for dz in range(-half, half + 1):
             soil_position = (x + dx, y, z + dz)
             soil = _block_data(client, soil_position)
             crop = _block_data(client, (x + dx, y + 1, z + dz))
-            if soil is None or crop is None:
-                return False
-
-            if soil["id"] == "minecraft:farmland":
-                farmland = True
-                if crop["id"] in _CROPS:
-                    crop_on_farmland = True
-            elif soil["id"] == "minecraft:water":
+            counts["reads"] += 2
+            counts["farmland"] += int(soil is not None and soil["id"] == "minecraft:farmland")
+            if soil is not None and soil["id"] == "minecraft:water":
                 state = soil.get("state")
                 level = state.get("level") if isinstance(state, Mapping) else None
                 if not isinstance(level, bool) and str(level) == "0":
-                    source_water = True
+                    counts["water"] += 1
+            if soil is None or crop is None:
+                counts["unread"] += int(soil is None) + int(crop is None)
+                return None
 
-    return source_water and farmland and crop_on_farmland
+            tillable = soil["id"] in TILLABLE
+            if abs(dx) + abs(dz) <= 1 and not tillable:
+                safe_center = False
+            if not (dx or dz) and crop["id"] not in {"minecraft:air", "minecraft:short_grass"}:
+                safe_center = False
+            if tillable:
+                if (dx or dz) and crop["id"] in {"minecraft:air", "minecraft:cave_air", "minecraft:short_grass"}:
+                    empty_soil += 1
+            if soil["id"] == "minecraft:farmland":
+                if crop["id"] in _CROPS:
+                    counts["crops"] += 1
+                    crops.add(crop["id"])
+                    state = crop.get("state")
+                    if (crop["id"] in {"minecraft:wheat", "minecraft:carrots"} and isinstance(state, Mapping)
+                            and str(state.get("age")) == "7"):
+                        ripe.add(crop["id"])
+
+    return PlotEvidence(bool(counts["water"]), frozenset(crops), frozenset(ripe), empty_soil, safe_center)
+
+
+def inspect_plot(client, origin, *, check=None, ripe_crop=None) -> PlotEvidence | None:
+    """Report incomplete reads separately from fully observed empty plots."""
+    counts = dict(water=0, farmland=0, crops=0, unread=0, reads=0)
+    plot = _inspect_plot(client, origin, counts)
+    if check is None:
+        return plot
+    if not counts["reads"]:
+        reason = "invalid_origin"
+    elif counts["unread"]:
+        reason = "unreadable_block"
+    elif not counts["water"]:
+        reason = "no_source_water"
+    elif not counts["farmland"]:
+        reason = "no_farmland"
+    elif not counts["crops"]:
+        reason = "no_supported_crop"
+    elif ripe_crop is not None and ripe_crop not in plot.ripe:
+        reason = "requested_crop_not_ripe"
+    else:
+        return plot
+    location = list(origin) if counts["reads"] else None
+    try:
+        summary = " ".join(f"{name}={value}" for name, value in counts.items())
+        prefix = "Refusing native farm harvest" if check == "native_harvest" else "Skipping farm harvest"
+        print(f"{prefix}: plot plane is unverified at {location} check={check} reason={reason} {summary}")
+        observability.emit_event("farm_plot_rejected", origin=location, check=check,
+                                 reason=reason, ripe_crop=ripe_crop, **counts)
+    except Exception:
+        pass  # Diagnostics must not interfere with the harvest guard.
+    return plot
+
+
+def verified_crop_plot_plane(client, origin, *, ripe_crop=None) -> bool:
+    """Only a complete, irrigated crop plane authorizes native harvesting."""
+    plot = inspect_plot(client, origin, check="native_harvest", ripe_crop=ripe_crop)
+    return bool(plot and plot.irrigated and plot.crops
+                and (ripe_crop is None or ripe_crop in plot.ripe))

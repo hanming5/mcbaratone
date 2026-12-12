@@ -16,7 +16,10 @@ from ..common.husbandry import BREEDING_FOOD, breed_pair
 from ..common.forestry import run_wood_cycle
 from ..common.inventory import get_inventory
 from ..common.navigation import find_nearby_block, goto
+from ..common.piglin_ward import nether_ward_hold_reason
 from ..common.storage_organizer import run_quartermaster_cycle
+from ..observability import job_attempt
+from . import iron_stockpile
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
     role_focused_candidates,
@@ -35,6 +38,7 @@ from .local_opportunity import (
 )
 from .safety_recovery import run_self_defense
 from .objective import Objective
+from .scheduler_diagnostics import DecisionTrace
 from .state_manager import Phase
 from .specialty_scheduler import select_profile_specialty_opportunities, select_specialty_opportunity
 from .work_progress import productive_snapshot, record_productive_attempt
@@ -282,6 +286,7 @@ def collect_game_signals(client: Any, resources: Any, state: Any) -> GameSignals
         threats = [threat for threat in assess_threats(entities, dict(snapshot)) if _threat_can_reach_player(threat.entity, dict(snapshot))]
     except Exception:
         threats = []
+        entities_observed = False
 
     dimension = str(snapshot.get("dimension", ""))
     crop_location = None
@@ -432,6 +437,8 @@ class AdaptiveScheduler:
         OpportunityKind.CROP_FARM: 180.0,
         OpportunityKind.WOOD_FARM: 60.0,
         OpportunityKind.IRON_MINE: 120.0,
+        OpportunityKind.IRON_REFILL: 120.0,
+        OpportunityKind.GOLD_TRIP: 120.0,
         OpportunityKind.FOOD_RECOVERY: 60.0,
         OpportunityKind.FOOD_PRODUCTION: 120.0,
         OpportunityKind.END_SUPPLY: 600.0,
@@ -460,6 +467,7 @@ class AdaptiveScheduler:
         mutual_aid.publish_requests(self.state, signals)
         return signals
 
+    @job_attempt
     def next_step(self, planner: Any) -> SchedulingDecision:
         """Observe once, run useful local work, or choose a runnable objective."""
         signals = self.observe()
@@ -472,35 +480,37 @@ class AdaptiveScheduler:
                 completed=completed,
                 known_portal=signals.known_portal,
             )
+        trace = DecisionTrace(self.state, role, signals, completed, self._COOLDOWNS)
         opportunity = None
         if allows_local_work(role):
-            opportunity = self.select_local_opportunity(
-                signals,
-                completed,
-                role=role,
-            )
+            opportunity = self.select_local_opportunity(signals, completed, role=role, trace=trace)
         if opportunity is not None:
+            trace.emit(local=opportunity)
             return SchedulingDecision(opportunity_result=self.run_local_opportunity(opportunity))
 
         candidates, focus_reason, role_complete = role_focused_candidates(
-            planner.runnable(),
-            planner.objectives,
-            completed,
-            role,
+            planner.runnable(), planner.objectives, completed, role,
         )
-        objective = planner.select(
-            candidates,
-            utility=lambda candidate: self.objective_score(candidate, signals),
-        )
+        def utility(candidate):
+            score = self.objective_score(candidate, signals)
+            trace.phases.append((candidate, score))
+            return score
+
+        objective = planner.select(candidates, utility=utility)
         if objective is not None and role is FleetRole.BALANCED and objective.phase in {Phase.NETHER_AND_BLAZE, Phase.WORLD_UNLOCK}:
-            food_hold = food_opportunity.balanced_prepared_food_hold_reason(signals)
-            if food_hold:
+            hold = food_opportunity.balanced_prepared_food_hold_reason(signals)
+            if not hold and objective.phase is Phase.NETHER_AND_BLAZE:
+                hold = nether_ward_hold_reason(self.client, self.state, signals.dimension)
+                trace.ward_gate = "held" if hold else "no_hold"
+            if hold:
+                trace.emit(objective=objective, hold=hold)
                 camp_breaker.clear_holds(self.state)
-                return SchedulingDecision(reasons=(food_hold,), role_hold=True)
+                return SchedulingDecision(reasons=(hold,), role_hold=True)
         if objective is None:
             # A hold is a decision to do nothing; say why, and bound repeats.
             hold_reason = local_work_hold_reason(signals)
             reasons = ((focus_reason,) if focus_reason else ()) + (hold_reason,)
+            trace.emit(hold="; ".join(reasons))
             (camp_breaker.note_hold(self.client, self.state, hold_reason) if local_work_blockers(signals) else camp_breaker.clear_holds(self.state))
             return SchedulingDecision(reasons=reasons, role_hold=role_complete)
         camp_breaker.clear_holds(self.state)
@@ -509,11 +519,8 @@ class AdaptiveScheduler:
         reasons = contribution.reasons or ("stable graph fallback",)
         if focus_reason:
             reasons = (focus_reason, *reasons)
-        return SchedulingDecision(
-            objective=objective,
-            score=self.objective_score(objective, signals),
-            reasons=reasons,
-        )
+        trace.emit(objective=objective, focus=focus_reason)
+        return SchedulingDecision(objective=objective, score=self.objective_score(objective, signals), reasons=reasons)
 
     @staticmethod
     def objective_score(objective: Objective, signals: GameSignals) -> float:
@@ -538,12 +545,15 @@ class AdaptiveScheduler:
         *,
         now: Optional[float] = None,
         role: Optional[FleetRole] = None,
+        trace: Optional[DecisionTrace] = None,
     ) -> Optional[LocalOpportunity]:
         """Choose one safe renewable-resource action, if any is useful now."""
         completed_set = set(completed)
         if Phase.SPAWN_BOOTSTRAP not in completed_set:
             return None
         current_time = time.time() if now is None else float(now)
+        if trace is not None:
+            trace.now = current_time
         role = FleetRole.BALANCED if role is None else role
         primary = select_specialty_opportunity(
             client=self.client,
@@ -555,7 +565,7 @@ class AdaptiveScheduler:
             cooldown_ready=self._cooldown_ready,
             allow_recovery=True,
         )
-        specialty_candidates = []
+        specialty_candidates = trace.offers if trace is not None else []
         if primary is not None and primary.kind in (OpportunityKind.SELF_DEFENSE, OpportunityKind.FOOD_RECOVERY):
             return primary
         if primary is not None:
@@ -572,9 +582,9 @@ class AdaptiveScheduler:
         runtime = self._runtime()
         last_borrowed = float(runtime.get("last_borrowed_specialty_at", 0) or 0)
         if current_time - last_borrowed >= self._BORROWED_SPECIALTY_COOLDOWN:
-            for borrowed in borrowed_specialty_roles(
-                self.state, role, now=current_time
-            ):
+            for borrowed in borrowed_specialty_roles(self.state, role, now=current_time):
+                if role is FleetRole.BALANCED and borrowed is FleetRole.QUARTERMASTER:
+                    continue  # A fleet-wide job must not bypass the balanced home check.
                 candidate = select_specialty_opportunity(
                     client=self.client,
                     state=self.state,
@@ -592,19 +602,14 @@ class AdaptiveScheduler:
         # Armour is survival work, offered in every role and phase.
         if (armor := armor_upkeep.select_armor_opportunity(self.client, signals, self._cooldown_ready(OpportunityKind.ARMOR_UPKEEP, current_time), self.state)) is not None:
             specialty_candidates.append(armor)
-        # Same reasoning as armour: the starter house and the pack have no
-        # other owner, so their upkeep is offered in every role and phase too.
         for upkeep in (
+            iron_stockpile.select_mining_job(self.client, self.state, signals, current_time, self._cooldown_ready),
             house_upkeep.select_house_upkeep_opportunity(self.state, signals, self._cooldown_ready(OpportunityKind.HOUSE_UPKEEP, current_time)),
             pack_upkeep.select_pack_opportunity(self.client, self.state, signals, self._cooldown_ready(OpportunityKind.PACK_UPKEEP, current_time)),
         ):
             if upkeep is not None:
                 specialty_candidates.append(upkeep)
-        if specialty_candidates and role is not FleetRole.BALANCED:
-            return max(specialty_candidates, key=lambda candidate: candidate.score)
-        if role is not FleetRole.BALANCED:
-            return None
-        if not signals.safe_for_local_work:  # self-gated safety work still runs
+        if role is not FleetRole.BALANCED or not signals.safe_for_local_work:
             return max(specialty_candidates, key=lambda c: c.score) if specialty_candidates else None
         candidates = specialty_candidates
         pairs = signals.animal_pairs()
@@ -708,19 +713,16 @@ class AdaptiveScheduler:
                 if opportunity.assigned_role != FleetRole.BALANCED.value:
                     self._runtime()["food_banked"] = result.after
             elif opportunity.kind is OpportunityKind.STORAGE_MAINTENANCE:
-                before_total = int(
-                    self._runtime().get("quartermaster_items_moved", 0) or 0
-                )
-                cycle = run_quartermaster_cycle(self.client, self.state)
+                before_total = int(self._runtime().get("quartermaster_items_moved", 0) or 0)
+                if opportunity.assigned_role == FleetRole.BALANCED.value and opportunity.location is None:
+                    raise ValueError("balanced storage needs a home anchor")
+                cycle = run_quartermaster_cycle(self.client, self.state, home=opportunity.location)
                 after_total = max(before_total, int(cycle.total_items_moved or 0))
                 self._runtime()["quartermaster_items_moved"] = after_total
-                result = OpportunityResult(
-                    opportunity,
-                    cycle.success,
-                    cycle.detail,
-                    before_total,
-                    after_total,
-                )
+                result = OpportunityResult(opportunity, cycle.success, cycle.detail, before_total, after_total)
+            elif opportunity.kind in (OpportunityKind.IRON_REFILL, OpportunityKind.GOLD_TRIP):
+                result = OpportunityResult(opportunity, *iron_stockpile.run_mining_job(
+                    self.client, self.state, opportunity.kind, self._cooldown_ready))
             elif opportunity.kind is OpportunityKind.ARMOR_UPKEEP:
                 result = OpportunityResult(opportunity, *armor_upkeep.run_armor_upkeep(self.client, self.state))
             elif opportunity.kind is OpportunityKind.HOUSE_UPKEEP:
@@ -737,13 +739,7 @@ class AdaptiveScheduler:
                 success, detail, before_total, after_total = run_scheduled_iron_cycle(
                     self.client, self.state, self._runtime()
                 )
-                result = OpportunityResult(
-                    opportunity,
-                    success,
-                    detail,
-                    before_total,
-                    after_total,
-                )
+                result = OpportunityResult(opportunity, success, detail, before_total, after_total)
         except Exception as exc:
             result = OpportunityResult(
                 opportunity,
@@ -765,6 +761,7 @@ class AdaptiveScheduler:
             productive_before,
             productive_snapshot(self.state),
             detail=result.detail,
+            assigned_role=opportunity.assigned_role,
         )
         camp_breaker.self_rescue_if_escalated(self.client, self.state, attempt)
         return result

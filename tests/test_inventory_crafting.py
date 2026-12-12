@@ -315,6 +315,60 @@ def test_food_and_iron_resumes_from_log_state_for_second_pickaxe(monkeypatch):
     assert transport.items["minecraft:stick"] >= 1
 
 
+def test_craft_with_table_only_funds_missing_tools(monkeypatch):
+    from baritone_client.common import resources
+
+    held = {"minecraft:stone_pickaxe": 1, "minecraft:cobblestone": 3, "minecraft:stick": 2}
+
+    def count(_client, item):
+        return held.get(item, 0)
+
+    def craft(_client, item, count):
+        assert (item, count) == ("minecraft:stone_pickaxe", 1)
+        held[item] += count
+        return True
+
+    monkeypatch.setattr(resources, "count_item", count)
+    monkeypatch.setattr(inventory, "count_item", count)
+    monkeypatch.setattr(resources, "craft", craft)
+    monkeypatch.setattr(resources, "gather_stone", lambda *_a, **_kw: pytest.fail("enough stone"))
+    monkeypatch.setattr("baritone_client.common.base.open_crafting_table", lambda _c: True)
+    monkeypatch.setattr(resources.time, "sleep", lambda _t: None)
+    assert resources._craft_with_table(DummyClient(DummyTransport()), "minecraft:stone_pickaxe", 2)
+    assert held["minecraft:stone_pickaxe"] == 2
+
+
+@pytest.mark.parametrize("gain", [0, 1, 2])
+def test_manual_bread_requires_full_output_delta(monkeypatch, gain):
+    held = {"minecraft:bread": 4, "minecraft:crafting_table": 1}
+    monkeypatch.setattr(inventory, "count_item", lambda _c, item: held.get(item, 0))
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+    monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _c: True)
+    monkeypatch.setattr("baritone_client.common.enclosed_workstation.prepare_sheltered_bread_craft",
+                        lambda *_: True)
+    clock = iter(range(100))
+    monkeypatch.setattr(inventory, "time", SimpleNamespace(time=lambda: next(clock), sleep=lambda _t: None))
+
+    def manual(_c, item, _placements, **kwargs):
+        assert kwargs["crafts"] == 2
+        held[item] += gain
+        return True
+
+    monkeypatch.setattr(harness_ops, "craft_recipe_manual", manual)
+    assert inventory.craft(DummyClient(DummyTransport()), "minecraft:bread", 2) is (gain == 2)
+
+
+def test_inventory_action_accepts_wheat_maps_without_counting_alias_twice(monkeypatch):
+    from baritone_client.actions.inventory import InventoryAction
+
+    action = InventoryAction()
+    data = {"inventory": {"minecraft:wheat": 3}, "items": [{"id": "minecraft:wheat", "count": 3}]}
+    monkeypatch.setattr(action, "run_command", lambda *_: {"data": data})
+    assert action.count_item(None, "minecraft:wheat") == 3
+    data["inventory"]["minecraft:wheat"] = True
+    assert action.get_inventory(None) == {}
+
+
 def test_crafting_action_uses_same_tool_dependency_guard(monkeypatch):
     transport = RecipeAwareTransport()
     context = SimpleNamespace(client=DummyClient(transport))
@@ -351,7 +405,7 @@ def test_crafting_table_manual_fallback_does_not_require_existing_table(monkeypa
         }
     )
     client = DummyClient(transport)
-    monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(inventory, "_wait_craft_result", lambda _c, item, target: item == "minecraft:crafting_table" and target == 1)
     monkeypatch.setattr(harness_ops, "available", lambda: True)
     monkeypatch.setattr(harness_ops, "craft_crafting_table_manual", lambda _client: True)
     monkeypatch.setattr(
@@ -371,7 +425,7 @@ def test_furnace_manual_fallback_requires_verified_table(monkeypatch):
     transport = DummyTransport()
     client = DummyClient(transport)
     calls = []
-    monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(inventory, "_wait_craft_result", lambda _c, item, target: item == "minecraft:furnace" and target == 1)
     monkeypatch.setattr(
         inventory,
         "count_item",
@@ -405,7 +459,7 @@ def test_bucket_manual_fallback_places_iron_v_recipe(monkeypatch):
     transport = DummyTransport()
     client = DummyClient(transport)
     calls = []
-    monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(inventory, "_wait_craft_result", lambda _c, item, target: item == "minecraft:bucket" and target == 1)
     monkeypatch.setattr(inventory, "count_item", lambda _client, item_id: 1 if item_id == "minecraft:crafting_table" else 0)
     monkeypatch.setattr(harness_ops, "available", lambda: True)
     monkeypatch.setattr(
@@ -639,7 +693,7 @@ def test_deposit_excess_uses_live_chest_screen_player_slots_only(monkeypatch):
             if route == "get_block":
                 return {"id": "minecraft:chest"}
             if route == "get_state":
-                return {"block_position": {"x": 1, "y": 65, "z": 1}}
+                return {"block_position": {"x": 1, "y": 65, "z": 1}, "health": 20, "food": 20, "is_pathing": False}
             if route == "get_screen":
                 slots = [
                     {"slot": index, "id": "minecraft:air", "count": 0}
@@ -687,7 +741,7 @@ def test_deposit_excess_does_not_claim_a_stack_that_failed_to_move(monkeypatch):
             if route == "get_block":
                 return {"id": "minecraft:chest"}
             if route == "get_state":
-                return {"block_position": {"x": 1, "y": 65, "z": 1}}
+                return {"block_position": {"x": 1, "y": 65, "z": 1}, "health": 20, "food": 20, "is_pathing": False}
             if route == "get_screen":
                 slots = [
                     {"slot": index, "id": "minecraft:air", "count": 0}
@@ -716,6 +770,9 @@ def test_withdraw_required_uses_chest_slots_and_leaves_other_storage(monkeypatch
             self.moved = False
 
         def dispatch(self, route, payload):
+            if route == "get_state":
+                return {"block_position": {"x": 2, "y": 65, "z": 1},
+                        "health": 20, "food": 20, "is_pathing": False}
             if route == "get_inventory":
                 return {"inventory": [], "armor": [], "offhand": []}
             if route == "get_block":
@@ -773,6 +830,8 @@ def test_withdraw_reattempts_present_chest_that_failed_to_open(
         DummyTransport(
             {
                 "get_inventory": {"inventory": [], "armor": [], "offhand": []},
+                "get_state": {"block_position": {"x": 2, "y": 65, "z": 1},
+                              "health": 20, "food": 20, "is_pathing": False},
                 "get_block": {"id": "minecraft:chest"},
             }
         )
@@ -785,6 +844,7 @@ def test_withdraw_reattempts_present_chest_that_failed_to_open(
         "baritone_client.common.harness_ops.open_container",
         lambda *_args, **_kwargs: opens.append(True) or False,
     )
+    client._storage_survival_abort = True
 
     assert inventory.withdraw_required_from_chest(
         client,
@@ -796,6 +856,7 @@ def test_withdraw_reattempts_present_chest_that_failed_to_open(
         (1, 65, 1),
         {"minecraft:bread": 6},
     ) == -1
+    assert client._storage_survival_abort is False
     # Both calls re-approached the still-present chest rather than the second
     # being short-circuited by the cooldown.
     assert opens == [True, True]
@@ -824,7 +885,8 @@ def test_catalog_withdraw_prefers_known_item_container(monkeypatch):
                 }
             ]
 
-    counts = {"minecraft:bread": 0}
+    # The shared chest helper compares carried stock with the target total.
+    counts = {"minecraft:bread": 5}
     visited = []
 
     monkeypatch.setattr(
@@ -867,7 +929,7 @@ def test_catalog_withdraw_prefers_known_item_container(monkeypatch):
         {"minecraft:bread": 8},
         state=SimpleNamespace(),
     ) == 1
-    assert visited == [(20, 65, 20)]
+    assert visited == []  # The verified opener owns movement to the selected chest.
     assert received_attempts == [1]
 
 
@@ -1013,7 +1075,7 @@ def test_deposit_loads_persisted_chest_chunk_before_rejecting_it(monkeypatch):
                 position = {"x": 1, "y": 65, "z": 1} if self.loaded else {
                     "x": 40, "y": 65, "z": 40
                 }
-                return {"block_position": position}
+                return {"block_position": position, "health": 20, "food": 20, "is_pathing": False}
             if route == "get_screen":
                 return {
                     "sync_id": 9,
@@ -1057,7 +1119,7 @@ def test_deposit_resumes_long_chest_return_after_progress_timeout(monkeypatch):
                     )
                 }
             if route == "get_state":
-                return {"block_position": dict(self.position)}
+                return {"block_position": dict(self.position), "health": 20, "food": 20, "is_pathing": False}
             if route == "get_screen":
                 return {
                     "sync_id": 9,
@@ -1104,6 +1166,7 @@ def test_deposit_aborts_chest_travel_when_health_drops(monkeypatch):
                 return {
                     "health": self.health,
                     "food_level": 20,
+                    "is_pathing": False,
                     "block_position": {"x": 0, "y": 65, "z": 0},
                 }
             return {}
@@ -1142,6 +1205,7 @@ def test_deposit_keeps_travelling_after_losing_a_little_health(monkeypatch):
                 return {
                     "health": self.health,
                     "food_level": 20,
+                    "is_pathing": False,
                     "block_position": {"x": 0, "y": 65, "z": 0},
                 }
             return {}
@@ -1232,7 +1296,7 @@ def test_dump_to_chest_uses_production_location_and_verified_screen(
             if route == "get_block":
                 return {"id": "minecraft:chest"}
             if route == "get_state":
-                return {"block_position": {"x": 11, "y": 64, "z": 20}}
+                return {"block_position": {"x": 11, "y": 64, "z": 20}, "health": 20, "food": 20, "is_pathing": False}
             if route == "get_screen":
                 slots = [
                     {"slot": index, "id": "minecraft:air", "count": 0}
@@ -1456,7 +1520,7 @@ def test_every_manual_grid_recipe_routes_to_manual_driver(monkeypatch):
         driven.clear()
         transport = DummyTransport()
         client = DummyClient(transport)
-        monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_a, **_k: False)
+        monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_a, **_k: bool(driven))
         monkeypatch.setattr(
             inventory,
             "count_item",
@@ -1489,7 +1553,7 @@ def test_manual_grid_recipe_scales_crafts_for_multi_output(monkeypatch):
 
     transport = DummyTransport()
     client = DummyClient(transport)
-    monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_a, **_k: False)
+    monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_a, **_k: bool(driven))
     monkeypatch.setattr(
         inventory,
         "count_item",

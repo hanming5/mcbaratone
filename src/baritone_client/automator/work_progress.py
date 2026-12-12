@@ -13,6 +13,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from ..observability import emit_diagnostic
+
 
 _COUNTER_KEYS = {
     "plots",
@@ -51,6 +53,14 @@ _COUNTER_KEYS = {
     "hostiles_cleared",
 }
 
+# Balanced production measures the carried reserve before and after a cycle.
+# A verified wheat plot or grain harvest can advance that goal before baking.
+_RESERVE_PROGRESS = {
+    "adaptive_scheduler.food_production.verified_delta_total",
+    "food_worker.plots",
+    "food_worker.wheat_harvested",
+}
+
 _PRODUCTIVE_OPPORTUNITIES = {
     "animal_farm",
     "crop_farm",
@@ -63,6 +73,10 @@ _PRODUCTIVE_OPPORTUNITIES = {
     "enchanting_material",
     "storage_maintenance",
     "armor_upkeep",
+    "house_upkeep",
+    "pack_upkeep",
+    "gold_trip",
+    "iron_refill",
 }
 
 
@@ -74,6 +88,23 @@ class ProductiveAttempt:
     no_progress_streak: int
     escalation_level: int
     delta: dict[str, int]
+
+
+def verified_opportunity_delta(result: Any) -> int:
+    """Normalize each successful producer's measurement into units gained.
+
+    Construction, equipment and production increase their target counters.
+    Pack upkeep measures items *off* plan, so only a reduction is progress.
+    Failed attempts can still report changed readings (such as a partial
+    mining trip). Keep those readings for diagnostics without crediting them.
+    """
+    kind = result.opportunity.kind.value
+    if kind not in _PRODUCTIVE_OPPORTUNITIES or result.success is not True:
+        return 0
+    before, after = result.before, result.after
+    if any(type(value) is not int or value < 0 for value in (before, after)):
+        return 0
+    return max(0, before - after if kind == "pack_upkeep" else after - before)
 
 
 def _number(value: Any) -> int | None:
@@ -117,10 +148,9 @@ def productive_snapshot(state: Any) -> dict[str, int]:
                 or not isinstance(raw, Mapping)
             ):
                 continue
-            for key in ("verified_delta_total",):
-                number = _number(raw.get(key))
-                if number is not None:
-                    snapshot[f"adaptive_scheduler.{kind}.{key}"] = number
+            total = raw.get("verified_delta_total")
+            if type(total) is int and total >= 0:
+                snapshot[f"adaptive_scheduler.{kind}.verified_delta_total"] = total
     return snapshot
 
 
@@ -135,6 +165,22 @@ def _positive_delta(
     }
 
 
+def _scheduler_delta(record, kind, before, after, delta):
+    """Count each job's cumulative total once, including across checkpoint reloads."""
+    key = f"adaptive_scheduler.{kind}.verified_delta_total"
+    for name in tuple(delta):
+        if name.startswith("adaptive_scheduler.") and name.endswith(".verified_delta_total"):
+            del delta[name]
+    if kind not in _PRODUCTIVE_OPPORTUNITIES or key not in after:
+        return
+    credited = record.get("verified_total_seen", 0)
+    baseline = max(before.get(key, 0), credited if type(credited) is int else 0)
+    current = after[key]
+    record["verified_total_seen"] = max(baseline, current)
+    if current > baseline:
+        delta[key] = current - baseline
+
+
 def record_productive_attempt(
     state: Any,
     kind: str,
@@ -142,6 +188,7 @@ def record_productive_attempt(
     after: Mapping[str, int],
     *,
     detail: str = "",
+    assigned_role: str = "",
     now: float | None = None,
 ) -> ProductiveAttempt:
     """Persist progress or escalate an unchanged action without inventing work."""
@@ -156,7 +203,10 @@ def record_productive_attempt(
 
     timestamp = time.time() if now is None else float(now)
     delta = _positive_delta(before, after)
-    progressed = bool(delta)
+    if kind == "food_production" and assigned_role == "balanced":
+        # Keep incidental harvests in the worker's totals, but don't let
+        # them reset the reserve job's retry delay or mask a stalled run.
+        delta = {key: value for key, value in delta.items() if key in _RESERVE_PROGRESS}
     ledger["attempts"] = int(ledger.get("attempts", 0) or 0) + 1
     ledger["last_kind"] = str(kind)
     ledger["last_attempt_at"] = timestamp
@@ -173,6 +223,8 @@ def record_productive_attempt(
     record["attempts"] = int(record.get("attempts", 0) or 0) + 1
     record["last_attempt_at"] = timestamp
     record["last_detail"] = str(detail)
+    _scheduler_delta(record, kind, before, after, delta)
+    progressed = bool(delta)
 
     if progressed:
         ledger["progress_events"] = int(ledger.get("progress_events", 0) or 0) + 1
@@ -189,6 +241,12 @@ def record_productive_attempt(
         ledger["escalation_level"] = min(4, 1 + (streak - 1) // 2)
         record["no_progress_streak"] = kind_streak
 
+    emit_diagnostic(
+        "productive_attempt", kind=kind, role=assigned_role,
+        progressed=progressed, delta=delta, detail=detail,
+        kind_streak=record["no_progress_streak"], streak=ledger["no_progress_streak"],
+        escalation_level=ledger["escalation_level"],
+    )
     return ProductiveAttempt(
         progressed=progressed,
         no_progress_streak=int(ledger.get("no_progress_streak", 0) or 0),
@@ -201,4 +259,5 @@ __all__ = [
     "ProductiveAttempt",
     "productive_snapshot",
     "record_productive_attempt",
+    "verified_opportunity_delta",
 ]

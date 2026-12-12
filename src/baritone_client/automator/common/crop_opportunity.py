@@ -6,6 +6,7 @@ import time
 from typing import Any, Callable
 
 from ...common.inventory import get_inventory
+from ...common.farm_site_travel import farm_goto, farm_site_fenced
 from ...common.navigation import find_nearby_block, goto
 from ...common.home_surface import protect_home_route
 from ..local_opportunity import LocalOpportunity
@@ -26,11 +27,14 @@ def run_crop_opportunity(
     """Hold home digging protection across the entire native crop process."""
     if opportunity.location is None:
         return False, "crop patch was unreachable", 0, 0
-    result = _run_crop_opportunity(
-        client, *opportunity.location, opportunity, timeout,
-        inventory_reader=inventory_reader, traveler=traveler,
-        block_finder=block_finder, sleeper=sleeper, state=state,
-    )
+    if farm_site_fenced(state, opportunity.location):
+        result = False, "crop patch near repeated drownings", 0, 0
+    else:
+        result = _run_crop_opportunity(
+            client, *opportunity.location, opportunity, timeout,
+            inventory_reader=inventory_reader, traveler=traveler,
+            block_finder=block_finder, sleeper=sleeper, state=state,
+        )
     if state is not None and isinstance(result, tuple):
         custom = getattr(state, "custom_data", None)
         if isinstance(custom, dict):
@@ -68,14 +72,16 @@ def _run_crop_opportunity(
     when the quick path finds nothing.
     """
     location = opportunity.location
-    if location is None or not traveler(client, *location, timeout=90, tolerance=5.0):
+    if location is None or not farm_goto(client, *location, traveler=traveler, timeout=90, tolerance=5.0):
         return False, "crop patch was unreachable", 0, 0
     before_inventory = inventory_reader(client)
+    initial = dict(before_inventory)
     before = sum(int(before_inventory.get(item, 0) or 0) for item in CROP_ITEMS)
     before_plantable = sum(int(before_inventory.get(item, 0) or 0) for item in PLANTABLE_ITEMS)
     client.transport.dispatch("farm", {"range": 8, "x": location[0], "y": location[1], "z": location[2], "replant": True})
     deadline = time.monotonic() + max(1.0, float(timeout))
     after = before
+    current = None
     safe = True
     try:
         while time.monotonic() < deadline:
@@ -98,6 +104,8 @@ def _run_crop_opportunity(
             stopped = True
         except Exception:
             pass
+        from ..food_opportunity import observe_food_cycle
+        observe_food_cycle("crop_farm", initial, current, origin=location)
         if stopped and safe and state is not None:
             from ..food_recovery_state import checkpointed_wheat_farm_origin
             if checkpointed_wheat_farm_origin(state) == tuple(location):
@@ -109,7 +117,7 @@ def _run_crop_opportunity(
     # it as productive instead of cycling through rebuild attempts forever.
     # The player may have moved during the farm command; re-center at the farm
     # location so the block search covers the actual patch.
-    if traveler(client, *location, timeout=30, tolerance=3.0):
+    if farm_goto(client, *location, traveler=traveler, timeout=30, tolerance=3.0):
         if block_finder(client, list(CROP_BLOCKS), radius=12):
             return True, "crop blocks present; awaiting maturation", before, after
 
