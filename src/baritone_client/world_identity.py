@@ -6,6 +6,7 @@ import hashlib
 import gzip
 import json
 import struct
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -188,7 +189,7 @@ def _seed_from(compound: Any, *keys: str) -> Optional[int]:
     for key in keys:
         compound = compound.get(key) if isinstance(compound, Mapping) else None
     seed = compound.get("seed") if isinstance(compound, Mapping) else None
-    return int(seed) if seed is not None else None
+    return seed if type(seed) is int else None
 
 
 def read_level_dat_seed(path: str | Path) -> Optional[int]:
@@ -206,7 +207,7 @@ def read_level_dat_seed(path: str | Path) -> Optional[int]:
     for source, keys in sources:
         try:
             seed = _seed_from(_read_nbt_root(source), *keys)
-        except (OSError, EOFError, UnicodeDecodeError, ValueError, struct.error):
+        except (OSError, EOFError, UnicodeDecodeError, ValueError, struct.error, zlib.error):
             seed = None
         if seed is not None:
             return seed
